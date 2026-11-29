@@ -250,6 +250,8 @@ FIND_PLACE = "FIND_PLACE"
 ACTIONS = {FIND_MUSIC, FIND_MOVIE, FIND_ITEM, FIND_PLACE, FIND_ALL}
 ACTION_COST = {FIND_MUSIC: 1, FIND_MOVIE: 1, FIND_ITEM: 1, FIND_PLACE: 1, FIND_ALL: 2}
 MY_LISTS = "MY_LISTS"
+CANCEL = "CANCEL"
+CANCEL_REPLY = {"content_type": "text", "title": "✖️", "payload": CANCEL}
 INVITE = "INVITE"
 LIST_KINDS = ("song", "movie", "item", "place")
 
@@ -261,11 +263,11 @@ def default_replies() -> list[dict]:
 
 
 def followup_replies(done: str) -> list[dict]:
-    """Buttons after a search: the other single searches + My lists; after 'Find everything' only
-    the two default buttons."""
+    """Buttons after a search: the other single searches + My lists + ✖️ (back to the two default
+    buttons); after 'Find everything' only the two default buttons."""
     if done == FIND_ALL:
         return default_replies()
-    return [q for q in QUICK_REPLIES if q["payload"] not in (done, FIND_ALL)]
+    return [q for q in QUICK_REPLIES if q["payload"] not in (done, FIND_ALL)] + [CANCEL_REPLY]
 
 # =============================================================================
 # Languages: the user picks one with flag buttons on first contact (or sends "language").
@@ -304,7 +306,23 @@ def lang_picker() -> list[dict]:
             for code, (title, _) in LANGUAGES.items()]
 
 
-MSG_CHOOSE_LANG = "🌍 Choose your language 👇"
+MSG_CHOOSE_LANG = ("🌍 Choose your language 👇\n(or just type it: English, Español, Português, Deutsch, Français, "
+                   "Italiano, Українська, Русский)")
+# Typed language names (Instagram on a computer doesn't show the flag buttons)
+LANGUAGE_WORDS: dict[str, str] = {}
+for _code, _words in {
+    "en": "english eng инглиш английский англійська inglés ingles inglês englisch anglais inglese 🇬🇧 🇺🇸",
+    "es": "español espanol spanish испанский іспанська espanhol spanisch espagnol spagnolo 🇪🇸",
+    "pt": "português portugues portuguese португальский португальська portugués portugiesisch portugais "
+          "portoghese brasileiro 🇧🇷 🇵🇹",
+    "de": "deutsch german немецкий німецька alemán aleman alemão allemand tedesco 🇩🇪",
+    "fr": "français francais french французский французька francés frances francês französisch francese 🇫🇷",
+    "it": "italiano italian итальянский італійська italien italienisch 🇮🇹",
+    "uk": "українська украинский ukrainian українська мова ucraniano ukrainisch ukrainien ucraino укр 🇺🇦",
+    "ru": "русский russian русская российский російська руский рус ruso russo russisch russe 🇷🇺",
+}.items():
+    for _w in _words.split():
+        LANGUAGE_WORDS[_w] = _code
 LANGUAGE_COMMANDS = {"language", "lang", "languages", "idioma", "língua", "lingua", "sprache", "langue",
                      "мова", "язык", "change language", "/language", "🌍"}
 MSG_LANG_SET = _L(
@@ -614,6 +632,18 @@ _L("Payments are temporarily unavailable. Please try again in a few minutes.",
    "I pagamenti non sono disponibili al momento. Riprova tra qualche minuto.",
    "Оплата тимчасово недоступна. Спробуй за кілька хвилин.", "Оплата временно недоступна. Попробуй через несколько минут.")
 
+_L("👌 Okay! Send me another Reel anytime.", "👌 ¡Listo! Mándame otro Reel cuando quieras.",
+   "👌 Beleza! Me mande outro Reel quando quiser.", "👌 Alles klar! Schick mir jederzeit ein neues Reel.",
+   "👌 D'accord ! Envoie-moi un autre Reel quand tu veux.", "👌 Ok! Mandami un altro Reel quando vuoi.",
+   "👌 Добре! Надсилай наступний Reels будь-коли.", "👌 Окей! Присылай следующий Reels в любой момент.")
+_L("💻 On a computer? Just type what to find: song · movie · outfit · place · all",
+   "💻 ¿En el ordenador? Escribe qué buscar: canción · película · ropa · lugar · todo",
+   "💻 No computador? Digite o que procurar: música · filme · roupa · lugar · tudo",
+   "💻 Am Computer? Schreib einfach, was ich finden soll: song · film · kleidung · ort · alles",
+   "💻 Sur ordinateur ? Écris ce que je dois trouver : chanson · film · tenue · lieu · tout",
+   "💻 Da computer? Scrivi cosa cercare: canzone · film · vestiti · luogo · tutto",
+   "💻 З комп'ютера? Просто напиши, що шукати: пісня · фільм · одяг · місце · все",
+   "💻 С компьютера? Просто напиши, что искать: песня · фильм · одежда · место · всё")
 _L("📚 Saved to My lists", "📚 Guardado en Mis listas", "📚 Salvo em Minhas listas", "📚 In Meine Listen gespeichert",
    "📚 Enregistré dans Mes listes", "📚 Salvato nelle mie liste", "📚 Збережено в «Мої списки»",
    "📚 Сохранено в «Мои списки»")
@@ -964,7 +994,7 @@ UNSUPPORTED_LINK_DOMAINS = (
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 FIND_KEYWORD_RE = re.compile(r"\bfind\b", re.IGNORECASE)
 
-BUILD = "2026-11-28 photo-search"  # shown in the startup log to confirm which code is deployed
+BUILD = "2026-11-29 no-dead-ends"  # shown in the startup log to confirm which code is deployed
 IG_TEXT_LIMIT = 950  # Instagram text messages must be < 1000 characters
 
 
@@ -3604,6 +3634,9 @@ class Bot:
             await self.show_list(igsid, payload[5:])
         elif payload == INVITE:
             await self.send_invite(igsid)
+        elif payload == CANCEL:
+            more = [q for q in default_replies() if q["payload"] != INVITE or self.s.referral_credits > 0]
+            await self.safe_send(igsid, "👌 Okay! Send me another Reel anytime.", more)
         else:
             return False
         return True
@@ -3703,6 +3736,10 @@ class Bot:
         if lowered in LANGUAGE_COMMANDS:
             await self.send_language_picker(igsid)
             return
+        code = LANGUAGE_WORDS.get(lowered) or (lowered if lowered in LANGUAGES and self.needs_language(igsid) else "")
+        if code:
+            await self.choose_language(igsid, code)
+            return
         if lowered in LIST_COMMANDS:
             await self.show_lists(igsid)
             return
@@ -3740,6 +3777,12 @@ class Bot:
             return
         if self.needs_language(igsid):
             await self.send_language_picker(igsid)
+            return
+        recent = user["last_media_url"] and user["updated_at"] and \
+            datetime.now(timezone.utc) - user["updated_at"] < timedelta(minutes=30)
+        if recent:  # sent a Reel, then typed something we don't understand → probably no buttons (computer)
+            await self.safe_send(igsid, "💻 On a computer? Just type what to find: song · movie · outfit · place · all",
+                                 QUICK_REPLIES)
             return
         await self.safe_send(igsid, welcome_text(self.s.bot_name, self.balance_line(user)))
 
@@ -3801,7 +3844,8 @@ class Bot:
             await self.safe_send(igsid, "📚 Your lists are empty for now — every song, movie, item and place I find "
                                         "for you is saved here automatically.")
             return
-        await self.ig.send_text(igsid, _t("📚 Your lists — what should I show?"), replies)
+        await self.ig.send_text(igsid, _t("📚 Your lists — what should I show?"),
+                                self.localized_replies(replies + [CANCEL_REPLY]))
 
     async def show_list(self, igsid: str, kind: str) -> None:
         if kind not in LIST_KINDS:
@@ -3816,14 +3860,15 @@ class Bot:
                  for r in rows[:10] if r["url"].startswith("https://")]
         others = [{"content_type": "text", "title": _t(self.LIST_LABELS[k], n=counts[k]), "payload": f"LIST_{k}"}
                   for k in LIST_KINDS if k != kind and counts.get(k)]
-        await self.safe_send(igsid, "\n".join(lines), None if cards else others or None)
+        nav = others + [CANCEL_REPLY]
+        await self.safe_send(igsid, "\n".join(lines), None if cards else nav)
         if cards:
             try:
                 await self.ig.send_generic_template(igsid, cards)
             except GraphAPIError as exc:
                 log.warning("List cards failed: %s", exc)
-            if others:
-                await self.ig.send_text(igsid, _t("📚 Your lists — what should I show?"), others)
+            await self.ig.send_text(igsid, _t("📚 Your lists — what should I show?") if others
+                                    else _t("Find something else? 👇"), nav)
 
     async def handle_admin(self, igsid: str, text: str) -> bool:
         """Secret DM commands (wrong code = ordinary text; 5 wrong tries lock the sender out):
