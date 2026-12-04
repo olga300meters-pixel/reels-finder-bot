@@ -125,6 +125,7 @@ class Settings:
     paywall_image_url: str
     # Business rules
     free_credits: int
+    free_per_day: int
     credits_per_pack: int
     subscription_days: int
     # Runtime limits
@@ -138,6 +139,7 @@ class Settings:
     ask_language: bool
     referral_credits: int
     referral_daily_cap: int
+    referral_max: int
     mentions_enabled: bool
     # Stripe
     stripe_secret_key: str
@@ -147,6 +149,8 @@ class Settings:
     stripe_automatic_tax: bool
     public_url: str
     sub_daily_limit: int
+    free_global_daily_limit: int
+    ice_breakers: bool
     mentions_per_hour: int
     ig_cookies: str
     download_proxy: str
@@ -184,7 +188,8 @@ class Settings:
             backup_ai_key=_env("BACKUP_AI_KEY", ""),
             backup_ai_model=_env("BACKUP_AI_MODEL", ""),
             gemini_thinking_level=_env("GEMINI_THINKING_LEVEL", "minimal").upper(),
-            audd_api_token=_env("AUDD_API_TOKEN", required=True),
+            # Optional: paid backup recogniser, used only when Shazam misses. Empty = off.
+            audd_api_token=_env("AUDD_API_TOKEN", ""),
             audd_timeout_sec=_env_float("AUDD_TIMEOUT_SEC", 8.0),
             lemon_checkout_url=_env("LEMON_CHECKOUT_URL", ""),  # empty = payments off
             lemon_subscription_checkout_url=_env("LEMON_SUBSCRIPTION_CHECKOUT_URL", ""),
@@ -192,11 +197,14 @@ class Settings:
             lemon_subscription_variant_ids=_env_list("LEMON_SUBSCRIPTION_VARIANT_IDS"),
             lemon_credit_pack_variant_ids=_env_list("LEMON_CREDIT_PACK_VARIANT_IDS"),
             paywall_image_url=_env("PAYWALL_IMAGE_URL", ""),
-            free_credits=_env_int("FREE_CREDITS", 3),
+            # One-time starting credits (on top of the daily free searches).
+            free_credits=_env_int("FREE_CREDITS", 0),
+            # Free searches every day (renew at 00:00 UTC). 0 = old model (only FREE_CREDITS).
+            free_per_day=_env_int("FREE_PER_DAY", 3),
             credits_per_pack=_env_int("CREDITS_PER_PACK", 50),
             subscription_days=_env_int("SUBSCRIPTION_DAYS", 30),
             max_download_mb=_env_int("MAX_DOWNLOAD_MB", 80),
-            max_parallel_jobs=_env_int("MAX_PARALLEL_JOBS", 4),
+            max_parallel_jobs=_env_int("MAX_PARALLEL_JOBS", 8),
             # Picks up DMs stuck in "Message requests" (Meta may not send webhooks for them). 0 = off.
             # Safety net for DMs stuck in "Message requests". Each poll is one Graph API call and Meta
             # limits calls per Instagram account (error 80002), so keep this slow. 0 = off.
@@ -212,8 +220,9 @@ class Settings:
             # New users pick a language with flag buttons first (0 = everyone gets English).
             ask_language=_env("ASK_LANGUAGE", "1").lower() not in ("0", "false", "no"),
             # Invite a friend → both get this many credits; max rewarded invites per person per day.
-            referral_credits=_env_int("REFERRAL_CREDITS", 3),
-            referral_daily_cap=_env_int("REFERRAL_DAILY_CAP", 10),
+            referral_credits=_env_int("REFERRAL_CREDITS", 5),
+            referral_daily_cap=_env_int("REFERRAL_DAILY_CAP", 5),
+            referral_max=_env_int("REFERRAL_MAX", 20),
             # Answer @mentions in comments under other people's Reels (free, rate-limited).
             mentions_enabled=_env("MENTIONS_ENABLED", "1").lower() not in ("0", "false", "no"),
             mentions_per_hour=_env_int("MENTIONS_PER_HOUR", 20),
@@ -229,7 +238,11 @@ class Settings:
             public_url=(_env("PUBLIC_URL", "") or (f"https://{_env('RAILWAY_PUBLIC_DOMAIN', '')}"
                                                     if _env("RAILWAY_PUBLIC_DOMAIN", "") else "")).rstrip("/"),
             # Fair use for Unlimited: max searches per day (protects against bots / resellers).
-            sub_daily_limit=_env_int("SUB_DAILY_LIMIT", 100),
+            sub_daily_limit=_env_int("SUB_DAILY_LIMIT", 30),
+            # Safety cap: free searches for the WHOLE bot per day (UTC). Paid credits/Plus keep working.
+            free_global_daily_limit=_env_int("FREE_GLOBAL_DAILY_LIMIT", 2000),
+            # Tappable questions on the empty chat screen (opened from the website link). 0 = off.
+            ice_breakers=_env("ICE_BREAKERS", "1").lower() not in ("0", "false", "no"),
             ig_cookies=_env("IG_COOKIES", ""),
             download_proxy=_env("DOWNLOAD_PROXY", ""),
             shazam_enabled=_env("SHAZAM_ENABLED", "1").lower() not in ("0", "false", "no"),
@@ -304,6 +317,34 @@ def _t(text: str, **kw: Any) -> str:
 def lang_picker() -> list[dict]:
     return [{"content_type": "text", "title": title, "payload": f"LANG_{code}"}
             for code, (title, _) in LANGUAGES.items()]
+
+
+# Ice Breakers: up to 4 tappable questions shown when someone opens a NEW chat with the bot
+# (e.g. from the ig.me link on the website). The payload carries the language, so tapping one
+# also sets the user's language — no flag picker needed. Not shown on Instagram for computers.
+ICE_BREAKERS = {  # our language → (Meta locales, [how it works, language, my lists, free searches])
+    "en": (["default", "en_US", "en_GB"], ["🎵 How does it work?", "🌍 Choose language", "📚 My lists",
+                                            "🎁 Get free searches"]),
+    "es": (["es_ES", "es_LA"], ["🎵 ¿Cómo funciona?", "🌍 Elegir idioma", "📚 Mis listas", "🎁 Búsquedas gratis"]),
+    "pt": (["pt_BR", "pt_PT"], ["🎵 Como funciona?", "🌍 Escolher idioma", "📚 Minhas listas", "🎁 Buscas grátis"]),
+    "de": (["de_DE"], ["🎵 Wie funktioniert das?", "🌍 Sprache wählen", "📚 Meine Listen", "🎁 Gratis-Suchen"]),
+    "fr": (["fr_FR"], ["🎵 Comment ça marche ?", "🌍 Choisir la langue", "📚 Mes listes", "🎁 Recherches gratuites"]),
+    "it": (["it_IT"], ["🎵 Come funziona?", "🌍 Scegli la lingua", "📚 Le mie liste", "🎁 Ricerche gratis"]),
+    "uk": (["uk_UA"], ["🎵 Як це працює?", "🌍 Обрати мову", "📚 Мої списки", "🎁 Безкоштовні пошуки"]),
+    "ru": (["ru_RU"], ["🎵 Как это работает?", "🌍 Выбрать язык", "📚 Мои списки", "🎁 Бесплатные поиски"]),
+}
+ICE_ACTIONS = ("HOW", "LANG", "LISTS", "INVITE")
+
+
+def ice_breakers_config(only_default: bool = False) -> dict:
+    blocks = []
+    for lang, (locales, questions) in ICE_BREAKERS.items():
+        ctas = [{"question": q, "payload": f"IB_{a}_{lang}"} for q, a in zip(questions, ICE_ACTIONS, strict=True)]
+        for loc in locales:
+            if only_default and loc != "default":
+                continue
+            blocks.append({"call_to_actions": ctas, "locale": loc})
+    return {"platform": "instagram", "ice_breakers": blocks}
 
 
 MSG_CHOOSE_LANG = ("🌍 Choose your language 👇\n(or just type it: English, Español, Português, Deutsch, Français, "
@@ -434,21 +475,21 @@ _L("This code has expired or run out 😕", "Este código caducó o se agotó �
    "Dieser Code ist abgelaufen oder aufgebraucht 😕", "Ce code a expiré ou est épuisé 😕",
    "Questo codice è scaduto o esaurito 😕", "Цей код закінчився або вичерпаний 😕", "Этот код истёк или закончился 😕")
 _L("Hey there! 👋 I'm {bot_name}.\n\nSend me any Reel (tap ✈️ under the Reel → send it to me), a video or a photo, "
-   "and in a few seconds I'll find:\n🎵 the song\n🎬 the movie or TV show\n👕 the outfit & items\n📍 the place\n\n{balance}",
+   "and in a few seconds I'll find:\n🎵 the song\n🎬 the movie or TV show\n👕 the outfit & items\n📍 the place\n\n💡 Works best with clear videos: popular songs, movies, branded items and recognisable places. A random backyard or a plain T-shirt can't be identified — and searches that find nothing are free.\n\n{balance}",
    "¡Hola! 👋 Soy {bot_name}.\n\nMándame cualquier Reel (toca ✈️ debajo del Reel → envíamelo), un video o una foto, "
-   "y en segundos encontraré:\n🎵 la canción\n🎬 la película o serie\n👕 la ropa y los objetos\n📍 el lugar\n\n{balance}",
+   "y en segundos encontraré:\n🎵 la canción\n🎬 la película o serie\n👕 la ropa y los objetos\n📍 el lugar\n\n💡 Funciona mejor con videos claros: canciones populares, películas, artículos de marca y lugares reconocibles. Un patio cualquiera o una camiseta lisa no se pueden identificar, y las búsquedas sin resultado son gratis.\n\n{balance}",
    "Oi! 👋 Eu sou o {bot_name}.\n\nMande qualquer Reel (toque em ✈️ embaixo do Reel → envie pra mim), um vídeo ou "
-   "uma foto, e em segundos eu acho:\n🎵 a música\n🎬 o filme ou série\n👕 a roupa e os itens\n📍 o lugar\n\n{balance}",
+   "uma foto, e em segundos eu acho:\n🎵 a música\n🎬 o filme ou série\n👕 a roupa e os itens\n📍 o lugar\n\n💡 Funciona melhor com vídeos nítidos: músicas populares, filmes, itens de marca e lugares conhecidos. Um quintal qualquer ou uma camiseta lisa não dá para identificar — e buscas sem resultado são grátis.\n\n{balance}",
    "Hey! 👋 Ich bin {bot_name}.\n\nSchick mir ein Reel (✈️ unter dem Reel → an mich senden), ein Video oder ein Foto, "
-   "und in Sekunden finde ich:\n🎵 den Song\n🎬 den Film oder die Serie\n👕 das Outfit & die Sachen\n📍 den Ort\n\n{balance}",
+   "und in Sekunden finde ich:\n🎵 den Song\n🎬 den Film oder die Serie\n👕 das Outfit & die Sachen\n📍 den Ort\n\n💡 Klappt am besten mit klaren Videos: bekannte Songs, Filme, Markensachen und erkennbare Orte. Einen beliebigen Hinterhof oder ein schlichtes T-Shirt kann niemand erkennen – und Suchen ohne Ergebnis sind gratis.\n\n{balance}",
    "Salut ! 👋 Je suis {bot_name}.\n\nEnvoie-moi un Reel (✈️ sous le Reel → envoie-le-moi), une vidéo ou une photo, "
-   "et en quelques secondes je trouve :\n🎵 la chanson\n🎬 le film ou la série\n👕 la tenue et les objets\n📍 le lieu\n\n{balance}",
+   "et en quelques secondes je trouve :\n🎵 la chanson\n🎬 le film ou la série\n👕 la tenue et les objets\n📍 le lieu\n\n💡 Ça marche le mieux avec des vidéos nettes : chansons connues, films, articles de marque et lieux reconnaissables. Une cour quelconque ou un t-shirt uni ne peuvent pas être identifiés — et les recherches sans résultat sont gratuites.\n\n{balance}",
    "Ciao! 👋 Sono {bot_name}.\n\nMandami un Reel (tocca ✈️ sotto il Reel → inviamelo), un video o una foto, "
-   "e in pochi secondi trovo:\n🎵 la canzone\n🎬 il film o la serie\n👕 l'outfit e gli oggetti\n📍 il luogo\n\n{balance}",
+   "e in pochi secondi trovo:\n🎵 la canzone\n🎬 il film o la serie\n👕 l'outfit e gli oggetti\n📍 il luogo\n\n💡 Funziona meglio con video nitidi: canzoni famose, film, articoli di marca e luoghi riconoscibili. Un cortile qualsiasi o una maglietta senza scritte non si possono identificare, e le ricerche senza risultato sono gratis.\n\n{balance}",
    "Привіт! 👋 Я {bot_name}.\n\nНадішли мені будь-який Reels (✈️ під Reels → мені), відео або фото, "
-   "і за кілька секунд я знайду:\n🎵 пісню\n🎬 фільм або серіал\n👕 одяг і речі\n📍 місце\n\n{balance}",
+   "і за кілька секунд я знайду:\n🎵 пісню\n🎬 фільм або серіал\n👕 одяг і речі\n📍 місце\n\n💡 Найкраще працює з чіткими відео: відомі пісні, фільми, брендові речі та впізнавані місця. Звичайний двір чи однотонну футболку впізнати неможливо — а пошуки без результату безкоштовні.\n\n{balance}",
    "Привет! 👋 Я {bot_name}.\n\nПришли мне любой Reels (✈️ под Reels → мне), видео или фото, "
-   "и за пару секунд я найду:\n🎵 песню\n🎬 фильм или сериал\n👕 одежду и вещи\n📍 место\n\n{balance}")
+   "и за пару секунд я найду:\n🎵 песню\n🎬 фильм или сериал\n👕 одежду и вещи\n📍 место\n\n💡 Лучше всего работает с чёткими видео: известные песни, фильмы, брендовые вещи и узнаваемые места. Обычный двор или однотонную футболку опознать невозможно — а поиски без результата бесплатные.\n\n{balance}")
 
 _L("📍 Find Place", "📍 Buscar lugar", "📍 Achar lugar", "📍 Ort finden", "📍 Le lieu", "📍 Trova luogo",
    "📍 Знайти місце", "📍 Найти место")
@@ -644,6 +685,39 @@ _L("💻 On a computer? Just type what to find: song · movie · outfit · place
    "💻 Da computer? Scrivi cosa cercare: canzone · film · vestiti · luogo · tutto",
    "💻 З комп'ютера? Просто напиши, що шукати: пісня · фільм · одяг · місце · все",
    "💻 С компьютера? Просто напиши, что искать: песня · фильм · одежда · место · всё")
+_L("🆓 Free today: {free} of {total}", "🆓 Gratis hoy: {free} de {total}", "🆓 Grátis hoje: {free} de {total}",
+   "🆓 Heute gratis: {free} von {total}", "🆓 Gratuit aujourd'hui : {free} sur {total}", "🆓 Gratis oggi: {free} su {total}",
+   "🆓 Безкоштовно сьогодні: {free} з {total}", "🆓 Бесплатно сегодня: {free} из {total}")
+_L("💳 Credits: {n}", "💳 Créditos: {n}", "💳 Créditos: {n}", "💳 Credits: {n}", "💳 Crédits : {n}", "💳 Crediti: {n}",
+   "💳 Кредити: {n}", "💳 Кредиты: {n}")
+_L("🔋 That was your last free search for today — new ones tomorrow!",
+   "🔋 Esa fue tu última búsqueda gratis de hoy. ¡Mañana tendrás más!",
+   "🔋 Essa foi sua última busca grátis de hoje — amanhã tem mais!",
+   "🔋 Das war deine letzte Gratis-Suche für heute – morgen gibt's neue!",
+   "🔋 C'était ta dernière recherche gratuite du jour — il y en aura d'autres demain !",
+   "🔋 Era la tua ultima ricerca gratuita di oggi: domani ne avrai altre!",
+   "🔋 Це був твій останній безкоштовний пошук на сьогодні — завтра будуть нові!",
+   "🔋 Это был последний бесплатный поиск на сегодня — завтра будут новые!")
+_L("🔋 Today's free searches are used up — new ones tomorrow!",
+   "🔋 Ya usaste las búsquedas gratis de hoy. ¡Mañana tendrás nuevas!",
+   "🔋 As buscas grátis de hoje acabaram — amanhã tem mais!",
+   "🔋 Die Gratis-Suchen für heute sind aufgebraucht – morgen gibt's neue!",
+   "🔋 Les recherches gratuites du jour sont épuisées — il y en aura d'autres demain !",
+   "🔋 Le ricerche gratuite di oggi sono finite: domani ne avrai altre!",
+   "🔋 Безкоштовні пошуки на сьогодні закінчилися — завтра будуть нові!",
+   "🔋 Бесплатные поиски на сегодня закончились — завтра будут новые!")
+_L("This invite code has reached its limit 🙂", "Este código de invitación llegó a su límite 🙂",
+   "Este código de convite atingiu o limite 🙂", "Dieser Einladungscode hat sein Limit erreicht 🙂",
+   "Ce code d'invitation a atteint sa limite 🙂", "Questo codice invito ha raggiunto il limite 🙂",
+   "Цей код запрошення вичерпав ліміт 🙂", "Этот код приглашения исчерпал лимит 🙂")
+_L("😅 So many people today that the free searches are all taken — come back tomorrow!",
+   "😅 Hoy hay tanta gente que se agotaron las búsquedas gratis. ¡Vuelve mañana!",
+   "😅 Hoje tem tanta gente que as buscas grátis acabaram — volte amanhã!",
+   "😅 Heute ist so viel los, dass die Gratis-Suchen weg sind – komm morgen wieder!",
+   "😅 Tant de monde aujourd'hui que les recherches gratuites sont épuisées — reviens demain !",
+   "😅 Oggi c'è così tanta gente che le ricerche gratuite sono finite: torna domani!",
+   "😅 Сьогодні стільки людей, що безкоштовні пошуки закінчилися — повертайся завтра!",
+   "😅 Сегодня столько желающих, что бесплатные поиски закончились — возвращайся завтра!")
 _L("📚 Saved to My lists", "📚 Guardado en Mis listas", "📚 Salvo em Minhas listas", "📚 In Meine Listen gespeichert",
    "📚 Enregistré dans Mes listes", "📚 Salvato nelle mie liste", "📚 Збережено в «Мої списки»",
    "📚 Сохранено в «Мои списки»")
@@ -968,7 +1042,7 @@ _L(MSG_PAYMENT_SUB,
 def welcome_text(bot_name: str, balance_line: str) -> str:
     return _t(
         "Hey there! 👋 I'm {bot_name}.\n\nSend me any Reel (tap ✈️ under the Reel → send it to me), a video or a photo, "
-        "and in a few seconds I'll find:\n🎵 the song\n🎬 the movie or TV show\n👕 the outfit & items\n📍 the place\n\n{balance}",
+        "and in a few seconds I'll find:\n🎵 the song\n🎬 the movie or TV show\n👕 the outfit & items\n📍 the place\n\n💡 Works best with clear videos: popular songs, movies, branded items and recognisable places. A random backyard or a plain T-shirt can't be identified — and searches that find nothing are free.\n\n{balance}",
         bot_name=bot_name, balance=balance_line)
 
 
@@ -994,7 +1068,7 @@ UNSUPPORTED_LINK_DOMAINS = (
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 FIND_KEYWORD_RE = re.compile(r"\bfind\b", re.IGNORECASE)
 
-BUILD = "2026-11-29 no-dead-ends"  # shown in the startup log to confirm which code is deployed
+BUILD = "2026-12-03 honest"  # shown in the startup log to confirm which code is deployed
 IG_TEXT_LIMIT = 950  # Instagram text messages must be < 1000 characters
 
 
@@ -1097,6 +1171,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS users_pay_token_idx ON users (pay_token);
 ALTER TABLE users ADD COLUMN IF NOT EXISTS stripe_customer TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS quota_day       DATE;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS quota_used      INT NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS free_day        DATE;      -- daily free searches
+ALTER TABLE users ADD COLUMN IF NOT EXISTS free_used       INT NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS finds (            -- "My lists": what the bot found for each user
     id          BIGSERIAL PRIMARY KEY,
@@ -1114,6 +1190,8 @@ CREATE TABLE IF NOT EXISTS referrals (
     referrer     TEXT NOT NULL,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- the inviter is rewarded only after the friend's first successful search (old rows: already rewarded)
+ALTER TABLE referrals ADD COLUMN IF NOT EXISTS rewarded BOOLEAN NOT NULL DEFAULT true;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS updated_at      TIMESTAMPTZ NOT NULL DEFAULT now();
 
 CREATE TABLE IF NOT EXISTS payment_events (
@@ -1360,9 +1438,10 @@ class Database:
         return code
 
     async def redeem_referral(self, igsid: str, code: str, credits: int, daily_cap: int,
-                              new_user_days: int = 7) -> tuple[str, str, int, int]:
-        """→ (status, referrer, referee_balance, referrer_balance).
-        status: ok | unknown | self | used | old | cap."""
+                              new_user_days: int = 7, max_total: int = 20) -> tuple[str, str, int, int]:
+        """→ (status, referrer, referee_balance, 0). The friend gets credits now; the inviter only
+        after the friend's first successful search (reward_referrer).
+        status: ok | unknown | self | used | old | cap | max."""
         assert self.pool
         async with self.pool.acquire() as conn, conn.transaction():
             referrer = await conn.fetchval("SELECT igsid FROM users WHERE ref_code = $1", code)
@@ -1373,20 +1452,37 @@ class Database:
             me = await conn.fetchrow("SELECT created_at FROM users WHERE igsid = $1", igsid)
             if me and me["created_at"] < datetime.now(timezone.utc) - timedelta(days=new_user_days):
                 return "old", referrer, 0, 0
-            today = await conn.fetchval(
-                "SELECT count(*) FROM referrals WHERE referrer = $1 AND created_at > now() - interval '1 day'",
-                referrer)
+            total, today = await conn.fetchrow(
+                "SELECT count(*), count(*) FILTER (WHERE created_at > now() - interval '1 day') "
+                "FROM referrals WHERE referrer = $1", referrer)
+            if total >= max_total:
+                return "max", referrer, 0, 0
             if today >= daily_cap:
                 return "cap", referrer, 0, 0
             inserted = await conn.execute(
-                "INSERT INTO referrals (referee_hash, referrer) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-                self._id_hash(igsid), referrer)
+                "INSERT INTO referrals (referee_hash, referrer, rewarded) VALUES ($1, $2, false) "
+                "ON CONFLICT DO NOTHING", self._id_hash(igsid), referrer)
             if not inserted.endswith("1"):
                 return "used", referrer, 0, 0
-            add = "UPDATE users SET credits = credits + $2::int, updated_at = now() WHERE igsid = $1 RETURNING credits"
-            mine = await conn.fetchval(add, igsid, credits)
-            theirs = await conn.fetchval(add, referrer, credits)
-            return "ok", referrer, mine or 0, theirs or 0
+            mine = await conn.fetchval(
+                "UPDATE users SET credits = credits + $2::int, updated_at = now() WHERE igsid = $1 RETURNING credits",
+                igsid, credits)
+            return "ok", referrer, mine or 0, 0
+
+    async def reward_referrer(self, igsid: str, credits: int) -> tuple[str, int] | None:
+        """Called after a successful search: if this user joined with an invite that isn't rewarded yet,
+        credits the inviter. → (referrer, referrer's new balance) or None."""
+        assert self.pool
+        async with self.pool.acquire() as conn, conn.transaction():
+            referrer = await conn.fetchval(
+                "UPDATE referrals SET rewarded = true WHERE referee_hash = $1 AND NOT rewarded RETURNING referrer",
+                self._id_hash(igsid))
+            if not referrer:
+                return None
+            balance = await conn.fetchval(
+                "UPDATE users SET credits = credits + $2::int, updated_at = now() WHERE igsid = $1 RETURNING credits",
+                referrer, credits)
+            return (referrer, balance) if balance is not None else None
 
     async def get_lang(self, igsid: str) -> str | None:
         assert self.pool
@@ -1403,17 +1499,20 @@ class Database:
             "UPDATE users SET credits = credits + $2::int, updated_at = now() WHERE igsid = $1 RETURNING credits",
             igsid, amount)
 
-    async def charge(self, igsid: str, cost: int) -> int | None:
-        """Atomically deducts credits. Returns the new balance or None if insufficient."""
+    async def charge(self, igsid: str, cost: int, free_per_day: int = 0) -> int | None:
+        """Atomically spends today's free searches first, then credits. Returns the new credit
+        balance, or None if free + credits are not enough."""
         assert self.pool
+        used = "(CASE WHEN free_day = (now() AT TIME ZONE 'utc')::date THEN free_used ELSE 0 END)"
+        take = f"LEAST($2::int, GREATEST($3::int - {used}, 0))"  # free searches used for this cost
         return await self.pool.fetchval(
-            """
-            UPDATE users SET credits = credits - $2, updated_at = now()
-             WHERE igsid = $1 AND credits >= $2
+            f"""
+            UPDATE users SET free_used = {used} + {take}, free_day = (now() AT TIME ZONE 'utc')::date,
+                             credits = credits - ($2::int - {take}), updated_at = now()
+             WHERE igsid = $1 AND credits >= $2::int - {take}
          RETURNING credits
             """,
-            igsid,
-            cost,
+            igsid, cost, free_per_day,
         )
 
     async def set_pending_notice(self, igsid: str, text: str) -> None:
@@ -1526,15 +1625,15 @@ class Database:
     async def sub_quota_used(self, igsid: str) -> int:
         assert self.pool
         return await self.pool.fetchval(
-            "SELECT CASE WHEN quota_day = CURRENT_DATE THEN quota_used ELSE 0 END FROM users WHERE igsid = $1",
+            "SELECT CASE WHEN quota_day = (now() AT TIME ZONE 'utc')::date THEN quota_used ELSE 0 END FROM users WHERE igsid = $1",
             igsid) or 0
 
     async def add_sub_quota(self, igsid: str, n: int) -> None:
         assert self.pool
         await self.pool.execute(
-            """UPDATE users SET quota_used = CASE WHEN quota_day = CURRENT_DATE THEN quota_used + $2::int
+            """UPDATE users SET quota_used = CASE WHEN quota_day = (now() AT TIME ZONE 'utc')::date THEN quota_used + $2::int
                                                   ELSE $2::int END,
-                                quota_day = CURRENT_DATE WHERE igsid = $1""", igsid, n)
+                                quota_day = (now() AT TIME ZONE 'utc')::date WHERE igsid = $1""", igsid, n)
 
     async def apply_subscription(self, event_key: str, igsid: str, event_name: str, days: int) -> datetime | None:
         """Extends sub_until by N days from max(now, current sub_until). None if duplicate."""
@@ -1814,6 +1913,25 @@ class InstagramClient:
             err = data.get("error") or {}
             raise GraphAPIError(resp.status_code, err.get("code"), err.get("error_subcode"),
                                 err.get("message") or resp.text[:300])
+
+    async def set_ice_breakers(self) -> str:
+        """Installs the Ice Breakers (localized; falls back to English-only if a locale is refused)."""
+        last = ""
+        for only_default in (False, True):
+            body = ice_breakers_config(only_default)
+            for url in (f"{self._base}/{self._account_id}/messenger_profile", f"{self._base}/me/messenger_profile"):
+                try:
+                    resp = await self._http.post(url, params={"platform": "instagram"}, json=body,
+                                                 headers={"Authorization": f"Bearer {self.token}"},
+                                                 timeout=httpx.Timeout(10.0, connect=3.0))
+                    data = resp.json()
+                except (httpx.HTTPError, ValueError) as exc:
+                    last = str(exc)
+                    continue
+                if resp.status_code < 400 and "error" not in data:
+                    return "localized" if not only_default else "english only"
+                last = _s((data.get("error") or {}).get("message"))[:200]
+        raise GraphAPIError(400, None, None, f"ice breakers not set: {last}")
 
     async def subscribe_app(self, fields: str) -> dict[str, Any]:
         """Subscribes the Instagram account to this app's webhooks (needed for Unified login)."""
@@ -2739,7 +2857,10 @@ _PLACE_RULES = (
     "nature spot. Use architecture, skyline, landscape, signs, shop names, licence plates, language on signs, "
     "and the Reel caption / location tag if given. Be as specific as possible (e.g. 'Oia viewpoint, Santorini' "
     "rather than just 'Greece'). If it's a generic room, studio or an unrecognisable street, set found=false. "
-    "Never invent a place; confidence is 0..1 (0.8+ only if you clearly recognise it)."
+    "Never invent a place; confidence is 0..1 (0.8+ only if you clearly recognise it). "
+    "Only identify PUBLIC places (landmarks, venues, beaches, nature, well-known streets). If it looks like a "
+    "private home, a residential yard, a private room or anything that could reveal where an ordinary person "
+    "lives, set found=false."
 )
 PROMPTS = {
     FIND_MOVIE: ("You receive up to 3 frames (20%, 50%, 80% of the clip) from an Instagram Reel. " + _MOVIE_RULES, MOVIE_SCHEMA),
@@ -3329,6 +3450,10 @@ class Bot:
                                             if settings.stripe_secret_key and settings.stripe_prices else None)
         self.langs: TTLCache = TTLCache(maxsize=20_000, ttl=3600)
         self.mention_times: deque[float] = deque()
+        self.audd_enabled = bool(settings.audd_api_token)
+        self.free_spent: dict[str, int] = {}  # UTC date → free searches used by everyone
+        self.audd_off_until = 0.0  # AudD paused (e.g. its quota ran out)
+        self.result_cache: TTLCache = TTLCache(maxsize=3000, ttl=24 * 3600)  # (reel, action, lang) → outcome
         self.photos: TTLCache = TTLCache(maxsize=600, ttl=24 * 3600)  # item crops for "Search by photo"
         self.mention_cache: TTLCache = TTLCache(maxsize=2000, ttl=6 * 3600)
         self.redeem_fails: dict[str, int] = {}
@@ -3361,11 +3486,34 @@ class Bot:
         sub = user["sub_until"]
         return bool(sub and sub > datetime.now(timezone.utc))
 
-    def balance_line(self, user: asyncpg.Record, credits: int | None = None) -> str:
+    def free_budget_ok(self) -> bool:
+        today = datetime.now(timezone.utc).date().isoformat()
+        return self.s.free_global_daily_limit <= 0 or self.free_spent.get(today, 0) < self.s.free_global_daily_limit
+
+    def note_free_spent(self, n: int) -> None:
+        if n <= 0:
+            return
+        today = datetime.now(timezone.utc).date().isoformat()
+        self.free_spent = {today: self.free_spent.get(today, 0) + n}  # drops older days
+        if self.free_spent[today] == self.s.free_global_daily_limit:
+            log.warning("Daily free-search cap reached (%d) — free searches paused until 00:00 UTC",
+                        self.s.free_global_daily_limit)
+
+    def free_left(self, user: asyncpg.Record) -> int:
+        if self.s.free_per_day <= 0:
+            return 0
+        used = user["free_used"] if user["free_day"] == datetime.now(timezone.utc).date() else 0
+        return max(self.s.free_per_day - (used or 0), 0)
+
+    def balance_line(self, user: asyncpg.Record, credits: int | None = None, free: int | None = None) -> str:
         if self.is_subscribed(user):
             return _t("⭐ Unlimited until {date}", date=f"{user['sub_until']:%b %d, %Y}")
         n = user["credits"] if credits is None else credits
-        return _t("💳 Credits left: {n}", n=n)
+        if self.s.free_per_day <= 0:
+            return _t("💳 Credits left: {n}", n=n)
+        line = _t("🆓 Free today: {free} of {total}", free=self.free_left(user) if free is None else free,
+                  total=self.s.free_per_day)
+        return f"{line} · {_t('💳 Credits: {n}', n=n)}" if n > 0 else line
 
     def checkout_link(self, base: str, igsid: str) -> str:
         sep = "&" if "?" in base else "?"
@@ -3401,7 +3549,8 @@ class Bot:
         intro = _t("💳 Choose a plan 👇 You'll pay on a secure Stripe page — the purchase is linked to your "
                    "Instagram account automatically.")
         if out_of_credits:
-            intro = _t("🔋 You're out of credits.") + "\n" + intro
+            intro = (_t("🔋 Today's free searches are used up — new ones tomorrow!") if self.s.free_per_day > 0
+                     else _t("🔋 You're out of credits.")) + "\n" + intro
         await self.safe_send(igsid, intro)
         try:
             await self.ig.send_generic_template(igsid, cards[:10])
@@ -3538,7 +3687,8 @@ class Bot:
             await self.send_invite(igsid)
             return
         if not self.s.lemon_checkout_url:
-            await self.safe_send(igsid, MSG_PAYMENTS_SOON)
+            await self.safe_send(igsid, "🔋 Today's free searches are used up — new ones tomorrow!"
+                                 if self.s.free_per_day > 0 else MSG_PAYMENTS_SOON)
             await self.send_invite(igsid)
             return
         credits_url = self.checkout_link(self.s.lemon_checkout_url, igsid)
@@ -3627,6 +3777,25 @@ class Bot:
             else:
                 await self.handle_text(sender, payload)
 
+    async def handle_ice_breaker(self, igsid: str, payload: str) -> None:
+        """IB_<ACTION>_<lang>: the tapped question tells us the user's language too."""
+        parts = payload.split("_")
+        action, lang = (parts[1], parts[2]) if len(parts) >= 3 else ("HOW", "en")
+        user = await self.db.get_or_create_user(igsid)
+        if lang in LANGUAGES and not user["lang"]:
+            await self.db.set_lang(igsid, lang)
+            self.langs[igsid] = lang
+            CURRENT_LANG.set(lang)
+            user = await self.db.get_or_create_user(igsid)
+        if action == "LANG":
+            await self.send_language_picker(igsid)
+        elif action == "LISTS":
+            await self.show_lists(igsid)
+        elif action == "INVITE":
+            await self.send_invite(igsid)
+        else:
+            await self.safe_send(igsid, welcome_text(self.s.bot_name, self.balance_line(user)))
+
     async def handle_menu_payload(self, igsid: str, payload: str) -> bool:
         if payload == MY_LISTS:
             await self.show_lists(igsid)
@@ -3634,6 +3803,8 @@ class Bot:
             await self.show_list(igsid, payload[5:])
         elif payload == INVITE:
             await self.send_invite(igsid)
+        elif payload.startswith("IB_"):
+            await self.handle_ice_breaker(igsid, payload)
         elif payload == CANCEL:
             more = [q for q in default_replies() if q["payload"] != INVITE or self.s.referral_credits > 0]
             await self.safe_send(igsid, "👌 Okay! Send me another Reel anytime.", more)
@@ -3806,8 +3977,8 @@ class Bot:
     async def redeem_referral(self, igsid: str, code: str) -> bool:
         if self.s.referral_credits <= 0:
             return False
-        status, referrer, mine, theirs = await self.db.redeem_referral(
-            igsid, code, self.s.referral_credits, self.s.referral_daily_cap)
+        status, referrer, mine, _ = await self.db.redeem_referral(
+            igsid, code, self.s.referral_credits, self.s.referral_daily_cap, max_total=self.s.referral_max)
         if status == "unknown":
             self.redeem_fails[igsid] = self.redeem_fails.get(igsid, 0) + 1
             return False
@@ -3820,14 +3991,22 @@ class Bot:
             "used": _t("You've already used an invite code 🙂"),
             "old": _t("Invite codes are only for new users 🙂"),
             "cap": _t("This invite code has reached today's limit — try again tomorrow 🙂"),
+            "max": _t("This invite code has reached its limit 🙂"),
         }[status]
         await self.safe_send(igsid, msg)
-        if status == "ok":
-            lang = CURRENT_LANG.get()
-            await self.notify_payment(referrer, "🎉 A friend joined with your invite code! +{credits} credits\n"
-                                                "💳 Credits left: {balance}", {"credits": n, "balance": theirs})
-            CURRENT_LANG.set(lang)
         return True
+
+    async def reward_referrer_if_due(self, igsid: str) -> None:
+        """The inviter gets the bonus once the invited friend has really used the bot."""
+        if self.s.referral_credits <= 0:
+            return
+        got = await self.db.reward_referrer(igsid, self.s.referral_credits)
+        if got:
+            referrer, balance = got
+            log.info("Referral reward: +%d to %s (friend %s searched)", self.s.referral_credits, referrer, igsid)
+            await self.notify_payment(referrer, "🎉 A friend joined with your invite code! +{credits} credits\n"
+                                                "💳 Credits left: {balance}",
+                                      {"credits": self.s.referral_credits, "balance": balance})
 
     # ---------------------------------------------------------------- my lists
 
@@ -4031,8 +4210,13 @@ class Bot:
                 if not user["last_media_url"]:
                     await self.safe_send(igsid, MSG_NO_MEDIA)
                     return
-                if not subscribed and user["credits"] < cost:
-                    await self.send_paywall(igsid, user, cost)
+                free_ok = self.free_budget_ok()
+                if not subscribed and user["credits"] + (self.free_left(user) if free_ok else 0) < cost:
+                    if not free_ok and self.free_left(user) > 0:
+                        await self.safe_send(igsid, "😅 So many people today that the free searches are all taken — "
+                                                    "come back tomorrow!", default_replies())
+                    else:
+                        await self.send_paywall(igsid, user, cost)
                     return
                 if subscribed and self.s.sub_daily_limit > 0 and \
                         await self.db.sub_quota_used(igsid) + cost > self.s.sub_daily_limit:
@@ -4068,11 +4252,19 @@ class Bot:
                     footer = self.balance_line(user)
                     await self.db.add_sub_quota(igsid, charge)
                 else:
-                    new_balance = await self.db.charge(igsid, charge)
+                    free_before = self.free_left(user) if free_ok else 0
+                    new_balance = await self.db.charge(igsid, charge, self.s.free_per_day if free_ok else 0)
+                    self.note_free_spent(min(charge, free_before))
                     if new_balance is None:  # should not happen thanks to the per-user lock
                         log.error("Charge race for %s (cost %s)", igsid, charge)
                         new_balance = max(user["credits"] - charge, 0)
-                    footer = self.balance_line(user, new_balance)
+                    free_after = max(free_before - charge, 0)
+                    footer = self.balance_line(user, new_balance, free_after)
+                    if new_balance > 0 or free_after > 0:
+                        new_balance = None if new_balance == 0 else new_balance  # 0 → "last search" nudge
+                    else:
+                        new_balance = 0
+                asyncio.create_task(_run_safely(self.reward_referrer_if_due, igsid))
 
                 try:
                     await self.db.save_finds(igsid, [f for b in outcome.branches.values() for f in b.finds])
@@ -4098,7 +4290,8 @@ class Bot:
                         await self.safe_send(igsid, cards_as_text(cards))
                     await self.safe_send(igsid, prompt, more)
                 if new_balance == 0:  # just used the last free search → offer the invite bonus
-                    await self.safe_send(igsid, "🔋 That was your last free search.")
+                    await self.safe_send(igsid, "🔋 That was your last free search for today — new ones tomorrow!"
+                                         if self.s.free_per_day > 0 else "🔋 That was your last free search.")
                     await self.send_invite(igsid)
             except Exception:  # noqa: BLE001 — never leave the user hanging
                 log.exception("Unexpected error while handling %s for %s", action, igsid)
@@ -4108,6 +4301,18 @@ class Bot:
                     typing_task.cancel()
 
     async def run_search(self, action: str, media_url: str, mid: str = "") -> SearchOutcome:
+        """Same Reel + same search + same language within 24 h → cached answer: instant and free."""
+        reel = instagram_post_url(media_url)
+        key = (reel, action, CURRENT_LANG.get()) if reel else None
+        if key and key in self.result_cache:
+            log.info("Cache hit: %s %s", action, describe_url(reel))
+            return self.result_cache[key]
+        outcome = await self._run_search(action, media_url, mid)
+        if key and outcome.any_found and not outcome.any_failed:
+            self.result_cache[key] = outcome
+        return outcome
+
+    async def _run_search(self, action: str, media_url: str, mid: str = "") -> SearchOutcome:
         async with self.jobs:
             workdir = Path(self.s.tmp_root) / uuid.uuid4().hex  # /tmp/{uuid}
             workdir.mkdir(parents=True, exist_ok=False)
@@ -4334,11 +4539,26 @@ class Bot:
             verified["_note"] = _t("🤔 Most likely:")
         return verified
 
+    def audd_ready(self) -> bool:
+        return self.audd_enabled and time.time() >= self.audd_off_until
+
+    async def _audd(self, mp3: bytes) -> dict | None:
+        """AudD as a backup. Errors never fail the search; quota/token errors pause AudD for 1 hour."""
+        try:
+            return await self.audd.recognize(mp3)
+        except ExternalServiceError as exc:
+            msg = str(exc).lower()
+            if any(w in msg for w in ("error 900", "error 901", "error 902", "limit", "token", "subscription")):
+                self.audd_off_until = time.time() + 3600
+                log.warning("AudD paused for 1 hour: %s", exc)
+            else:
+                log.warning("AudD failed: %s", exc)
+            return None
+
     async def recognize_song(self, info: MediaInfo, workdir: Path,
                              hint: ResolvedPost | None = None) -> dict | None:
-        """0) Instagram's licensed-track label → 1) AudD + Shazam race → 2) Shazam on sped-up /
-        slowed versions + Gemini listening (verified in the iTunes catalog).
-        Raises ExternalServiceError only if AudD failed AND nothing was found."""
+        """0) Instagram's licensed-track label → 1) Shazam → 2) Shazam variants + AudD backup →
+        3) Gemini listening (started at the beginning, verified in the iTunes catalog)."""
         mp3 = await extract_audio_clip(info, workdir)  # MediaUnavailable for photos / silent clips
         loop = asyncio.get_running_loop()
         started = loop.time()
@@ -4353,55 +4573,50 @@ class Bot:
         ai_task = (asyncio.create_task(self._ai_song(info, workdir, hint.caption if hint else "", label))
                    if self.s.ai_song_enabled else None)
         try:
-            audd_task = asyncio.create_task(self.audd.recognize(mp3))
-            names = {audd_task: "AudD", asyncio.create_task(self._shazam_once(info, workdir)): "Shazam"}
-            for task in names:  # mark errors as retrieved even if the other engine wins first
-                task.add_done_callback(lambda t: t.cancelled() or t.exception())
-            pending: set[asyncio.Task] = set(names)
-            audd_error: BaseException | None = None
-            try:  # whichever fingerprint engine finds the song first wins
-                while pending:
-                    done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-                    for task in done:
-                        if task.exception() is not None:
-                            if task is audd_task:
-                                audd_error = task.exception()
-                            else:
-                                log.warning("Shazam branch error: %s", task.exception())
-                            continue
-                        if task.result():
-                            log.info("Song found by %s in %.1fs", names[task], loop.time() - started)
-                            return task.result()
-            finally:
-                for task in pending:
-                    task.cancel()
+            # 1) Shazam (free, biggest catalogue). AudD only if Shazam is off.
+            first: dict[asyncio.Task, str] = {}
+            audd_used = False
+            if self.shazam:
+                first[asyncio.create_task(self._shazam_once(info, workdir))] = "Shazam"
+            elif self.audd_ready():
+                first[asyncio.create_task(self._audd(mp3))] = "AudD"
+                audd_used = True
+            for task, name in first.items():
+                res = await task
+                if res:
+                    log.info("Song found by %s in %.1fs", name, loop.time() - started)
+                    return res
 
-            if self.shazam:  # 0.8 / 0.88 undo "sped up" edits, 1.2 undoes "slowed + reverb";
-                # plus a cleaned-up clip and another part of the video (bad audio, late chorus)
+            # 2) In parallel: Shazam on sped-up / slowed / cleaned-up / middle parts + AudD as backup
+            attempts: list[tuple[float, float | None, bool]] = []
+            if self.shazam:  # 0.8 / 0.88 undo "sped up" edits, 1.2 undoes "slowed + reverb"
                 mid = max(info.duration / 2 - 6, 0) if info.duration >= 20 else None
                 attempts = [(0.8, None, False), (0.88, None, False), (1.2, None, False), (1.0, None, True)]
                 if mid is not None:
                     attempts.append((1.0, mid, True))
-                variants = await asyncio.gather(*(self._shazam_once(info, workdir, r, st, cl) for r, st, cl in attempts),
-                                                return_exceptions=True)
-                for (rate, _st, _cl), res in zip(attempts, variants, strict=True):
-                    if res and not isinstance(res, BaseException):
-                        log.info("Song found by Shazam (speed x%.2f, start=%s, clean=%s) in %.1fs", 1 / rate, _st,
-                                 _cl, loop.time() - started)
-                        if rate != 1.0:
-                            res["_note"] = _t("⚡ This Reel uses a sped-up version of:" if rate < 1
-                                              else "🐢 This Reel uses a slowed-down version of:")
-                        return res
+            jobs: list[Any] = [self._shazam_once(info, workdir, r, st, cl) for r, st, cl in attempts]
+            if not audd_used and self.audd_ready():
+                jobs.append(self._audd(mp3))
+            got = await asyncio.gather(*jobs, return_exceptions=True)
+            if len(got) > len(attempts) and got[-1] and not isinstance(got[-1], BaseException):
+                log.info("Song found by AudD (backup) in %.1fs", loop.time() - started)
+                return got[-1]
+            for (rate, _st, _cl), res in zip(attempts, got[:len(attempts)], strict=True):
+                if res and not isinstance(res, BaseException):
+                    log.info("Song found by Shazam (speed x%.2f, start=%s, clean=%s) in %.1fs", 1 / rate, _st,
+                             _cl, loop.time() - started)
+                    if rate != 1.0:
+                        res["_note"] = _t("⚡ This Reel uses a sped-up version of:" if rate < 1
+                                          else "🐢 This Reel uses a slowed-down version of:")
+                    return res
             if ai_task:
                 res = await ai_task
                 if res:
                     log.info("Song found by AI (verified) in %.1fs", loop.time() - started)
                     return res
-            log.info("Song not recognised (AudD %s, Shazam %s, AI %s) in %.1fs",
-                     "error" if audd_error else "miss", "miss" if self.shazam else "off",
+            log.info("Song not recognised (Shazam %s, AudD %s, AI %s) in %.1fs",
+                     "miss" if self.shazam else "off", "miss" if self.audd_enabled else "off",
                      "miss" if ai_task else "off", loop.time() - started)
-            if audd_error:
-                raise audd_error
             return None
         finally:
             if ai_task and not ai_task.done():
@@ -4783,6 +4998,11 @@ async def lifespan(app: FastAPI):
     refresh_task = asyncio.create_task(bot.token_refresh_loop())
     poll_task = asyncio.create_task(bot.inbox_poll_loop())
     await vision.discover_models()
+    if settings.ice_breakers:
+        try:
+            log.info("Ice Breakers installed (%s)", await ig.set_ice_breakers())
+        except (GraphAPIError, httpx.HTTPError) as exc:
+            log.warning("Could not set Ice Breakers: %s", exc)
     if bot.stripe:
         await bot.stripe.load_prices(list(settings.stripe_prices.values()))
         if not settings.public_url:
